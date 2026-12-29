@@ -52,3 +52,11 @@ def test_only_when_background_and_someone_is_logged_in(monkeypatch, session, log
     answers = {"managername": SimpleNamespace(returncode=0, stdout=session + "\n"), "print": SimpleNamespace(returncode=logged_in, stdout="")}
     monkeypatch.setattr(desktop, "_launchctl", lambda *args: answers[args[0]])
     assert desktop.needed() is expected
+
+
+def test_a_bad_link_gives_a_readable_error(monkeypatch, capfd):
+    monkeypatch.setattr(desktop, "needed", lambda: False)
+    with pytest.raises(SystemExit) as stop:
+        desktop.main("twitter", ["tweet", "notanid"])
+    out, err = capfd.readouterr()
+    assert stop.value.code == 1 and "Invalid tweet ID" in out + err and "Traceback" not in out + err

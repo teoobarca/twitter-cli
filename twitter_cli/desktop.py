@@ -75,7 +75,8 @@ def run(command: List[str]) -> Optional[int]:
 
 def main(launcher: str, args: List[str]) -> None:
     """Entry point of the installed command."""
-    from .cli import cli
+    from .cli import _exit_with_error, cli
+    from .exceptions import TwitterError
 
     offline = not args or args[0] in ("completion", "--version") or "--help" in args
     if not offline and "TWITTER_IN_DESKTOP" not in os.environ and needed():
@@ -83,4 +84,7 @@ def main(launcher: str, args: List[str]) -> None:
         if code is not None:
             sys.exit(code)
     sys.argv = ["twitter", *args]
-    cli(prog_name="twitter")
+    try:
+        cli(prog_name="twitter")
+    except (TwitterError, RuntimeError) as exc:
+        _exit_with_error(exc)  # one readable line instead of a traceback
