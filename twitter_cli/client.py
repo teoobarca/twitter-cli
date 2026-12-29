@@ -76,7 +76,7 @@ _ABSOLUTE_MAX_COUNT = 1000
 # X serves these lists over POST; every other POST would change the account.
 _READ_OVER_POST = ("SearchTimeline", "Followers", "Following")
 _GRAPHQL_PATH = re.compile(r"/i/api/graphql/([A-Za-z0-9_-]+)/([A-Za-z]+)")
-_READ_PATHS = ("/i/api/1.1/account/multi/list.json", "/i/api/1.1/account/settings.json", "/home")
+_READ_PATHS = ("/i/api/1.1/account/multi/list.json", "/home")
 
 
 def _assert_read_only(url, method):

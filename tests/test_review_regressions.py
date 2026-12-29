@@ -258,7 +258,11 @@ def test_doctor_refresh_and_error_exit_code(monkeypatch, tmp_path) -> None:
         "twitter_cli.cli.get_cookies",
         lambda: {"auth_token": "super_secret_auth", "ct0": "super_secret_ct0", "cookie_string": "auth_token=super_secret_auth; ct0=super_secret_ct0"},
     )
-    monkeypatch.setattr("twitter_cli.cli.verify_cookies", lambda *_args: {"screen_name": "alice"})
+    monkeypatch.setattr(
+        "twitter_cli.cli.TwitterClient.fetch_me",
+        lambda _self: UserProfile(id="1", name="Alice", screen_name="alice"),
+    )
+    monkeypatch.setattr("twitter_cli.cli.TwitterClient._ensure_client_transaction", lambda _self: None)
     monkeypatch.setattr(
         "twitter_cli.cli.refresh_query_ids",
         lambda _fetch: {"HomeTimeline": "LIVE_ID"},

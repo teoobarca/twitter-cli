@@ -13,11 +13,10 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, Iterable, Optional, Tuple
+from typing import Dict, Iterable, Tuple
 
 from Cryptodome.Cipher import AES
 
-from .constants import BEARER_TOKEN, get_user_agent
 from .exceptions import AuthenticationError
 
 logger = logging.getLogger(__name__)
@@ -99,21 +98,3 @@ def get_cookies() -> Dict[str, str]:
         "ct0": found["ct0"],
         "cookie_string": "; ".join("%s=%s" % item for item in found.items()),
     }
-
-
-def verify_cookies(auth_token: str, ct0: str, cookie_string: Optional[str] = None) -> Dict[str, Any]:
-    """Ask X whose cookies these are. Raises AuthenticationError when they are rejected."""
-    from .client import _signed_send
-
-    headers = {
-        "Authorization": "Bearer %s" % BEARER_TOKEN,
-        "Cookie": cookie_string or "auth_token=%s; ct0=%s" % (auth_token, ct0),
-        "X-Csrf-Token": ct0,
-        "X-Twitter-Active-User": "yes",
-        "X-Twitter-Auth-Type": "OAuth2Session",
-        "User-Agent": get_user_agent(),
-    }
-    resp = _signed_send("GET", "https://x.com/i/api/1.1/account/settings.json", headers, timeout=10)
-    if resp.status_code in (401, 403):
-        raise AuthenticationError("X rejected the login (HTTP %d). Sign in to x.com in Chrome again." % resp.status_code)
-    return {"screen_name": resp.json().get("screen_name", "")} if resp.status_code == 200 else {}

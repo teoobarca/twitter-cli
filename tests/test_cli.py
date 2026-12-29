@@ -826,7 +826,11 @@ def test_cli_doctor_json_never_leaks_secrets(monkeypatch, tmp_path) -> None:
         "twitter_cli.cli.get_cookies",
         lambda: {"auth_token": "super-secret-auth-token", "ct0": "super-secret-ct0", "cookie_string": "auth_token=super-secret-auth-token; ct0=super-secret-ct0"},
     )
-    monkeypatch.setattr("twitter_cli.cli.verify_cookies", lambda *_args: {"screen_name": "alice"})
+    monkeypatch.setattr(
+        "twitter_cli.cli.TwitterClient.fetch_me",
+        lambda _self: UserProfile(id="1", name="Alice", screen_name="alice"),
+    )
+    monkeypatch.setattr("twitter_cli.cli.TwitterClient._ensure_client_transaction", lambda _self: None)
     result = runner.invoke(cli, ["doctor", "--json"])
 
     assert result.exit_code == 0, result.output

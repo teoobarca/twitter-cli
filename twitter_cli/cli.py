@@ -40,7 +40,7 @@ import yaml
 
 from . import __version__
 from . import seen
-from .auth import get_cookies, verify_cookies
+from .auth import get_cookies
 from .brief import brief
 from .cache import resolve_cached_tweet, save_tweet_cache
 from .exceptions import InvalidInputError, TwitterError
@@ -1355,9 +1355,8 @@ def doctor(refresh, as_json, as_yaml):
 
     # 3. Login (never reveals cookie values)
     try:
-        cookies = get_cookies()
-        name = verify_cookies(cookies["auth_token"], cookies["ct0"], cookies["cookie_string"]).get("screen_name")
-        checks.append({"category": "auth", "status": "pass", "message": "Signed in as @%s" % (name or "?")})
+        name = _get_client(load_config(), quiet=True).fetch_me().screen_name
+        checks.append({"category": "auth", "status": "pass", "message": "Signed in as @%s" % name})
     except (TwitterError, RuntimeError) as exc:
         checks.append({"category": "auth", "status": "error", "message": str(exc)})
 
