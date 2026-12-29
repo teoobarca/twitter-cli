@@ -20,7 +20,8 @@ classifiers = [
     "Topic :: Utilities",
 ]
 dependencies = [
-    "browser-cookie3>=0.19",
+    "certifi>=2026.11.20",
+    "pycryptodomex>=3.23",
     "click>=8.0",
     "rich>=13.0",
     "PyYAML>=6.0",

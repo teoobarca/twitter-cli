@@ -39,7 +39,9 @@ from rich.text import Text
 import yaml
 
 from . import __version__
+from . import seen
 from .auth import get_cookies, verify_cookies
+from .brief import brief
 from .cache import resolve_cached_tweet, save_tweet_cache
 from .exceptions import InvalidInputError, TwitterError
 try:
@@ -320,7 +322,7 @@ def _fetch_and_display(fetch_fn, label, emoji, max_count, as_json, as_yaml, outp
 
     save_tweet_cache(filtered)
 
-    if emit_structured(tweets_to_data(filtered), as_json=as_json, as_yaml=as_yaml):
+    if _emit_timeline_structured(filtered, None, as_json=as_json, as_yaml=as_yaml):
         return
 
     print_tweet_table(
@@ -356,7 +358,10 @@ def _print_news_table(stories, title="News stories"):
 
 def _emit_timeline_structured(tweets, next_cursor, *, as_json, as_yaml):
     # type: (TweetList, Optional[str], bool, bool) -> bool
-    """Emit timeline data with pagination metadata while keeping `data` a tweet list."""
+    """Emit timeline data: brief text for agents and pipes, JSON/YAML with a cursor when asked for."""
+    if default_structured_format(as_json=as_json, as_yaml=as_yaml) == "brief":
+        click.echo(brief(tweets, next_cursor))
+        return True
     payload = success_payload(tweets_to_data(tweets))
     if next_cursor:
         payload["pagination"] = {"nextCursor": next_cursor}
@@ -364,9 +369,9 @@ def _emit_timeline_structured(tweets, next_cursor, *, as_json, as_yaml):
 
 
 def _run_bookmarks_command(
-    max_count, as_json, as_yaml, output_file, do_filter, compact=False, full_text=False, cursor=None
+    max_count, as_json, as_yaml, output_file, do_filter, compact=False, full_text=False, cursor=None, only_new=False
 ):
-    # type: (Optional[int], bool, bool, Optional[str], bool, bool, bool, Optional[str]) -> None
+    # type: (Optional[int], bool, bool, Optional[str], bool, bool, bool, Optional[str], bool) -> None
     """Fetch bookmarks with optional cursor-based pagination."""
     config = load_config()
     rich_output = use_rich_output(as_json=as_json, as_yaml=as_yaml, compact=compact)
@@ -374,6 +379,15 @@ def _run_bookmarks_command(
     def _run():
         client = _get_client(config, quiet=not rich_output)
         fetch_count = _resolve_configured_count(config, max_count)
+        if only_new:
+            before = seen.load()
+            tweets, left = seen.fetch_new(client, fetch_count, before)
+            if as_json or as_yaml:
+                _emit_timeline_structured(tweets, left, as_json=as_json, as_yaml=as_yaml)
+            else:
+                click.echo(brief(tweets, left) if tweets else "No new bookmarks.")
+            seen.save(tweets, before)  # only after they were handed over
+            return
         if rich_output:
             console.print("🔖 Fetching bookmarks (%d tweets)...\n" % fetch_count)
         start = time.time()
@@ -545,14 +559,15 @@ def favorites(ctx, max_count, as_json, as_yaml, output_file, do_filter, full_tex
 
 @cli.group(name="bookmarks", invoke_without_command=True)
 @click.option("--max", "-n", "max_count", type=int, default=None, help="Max number of tweets to fetch.")
+@click.option("--new", "only_new", is_flag=True, help="Only bookmarks not yet shown by an earlier --new.")
 @click.option("--cursor", type=str, default=None, help="Pagination cursor to continue a previous bookmarks fetch.")
 @structured_output_options
 @click.option("--output", "-o", "output_file", type=str, default=None, help="Save tweets to JSON file.")
 @click.option("--filter", "do_filter", is_flag=True, help="Enable score-based filtering.")
 @click.option("--full-text", is_flag=True, help="Show full tweet text in table output.")
 @click.pass_context
-def bookmarks(ctx, max_count, cursor, as_json, as_yaml, output_file, do_filter, full_text):
-    # type: (Any, Optional[int], Optional[str], bool, bool, Optional[str], bool, bool) -> None
+def bookmarks(ctx, max_count, cursor, only_new, as_json, as_yaml, output_file, do_filter, full_text):
+    # type: (Any, Optional[int], Optional[str], bool, bool, bool, Optional[str], bool, bool) -> None
     """Fetch bookmarked tweets, or manage bookmark folders."""
     if ctx.invoked_subcommand is None:
         _run_bookmarks_command(
@@ -564,6 +579,7 @@ def bookmarks(ctx, max_count, cursor, as_json, as_yaml, output_file, do_filter, 
             compact=ctx.obj.get("compact", False),
             full_text=full_text,
             cursor=cursor,
+            only_new=only_new,
         )
 
 

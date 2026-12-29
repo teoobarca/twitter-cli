@@ -53,7 +53,7 @@ def default_structured_format(*, as_json: bool, as_yaml: bool) -> str | None:
         return None
 
     if not sys.stdout.isatty():
-        return "yaml"
+        return "brief"
     return None
 
 
@@ -76,6 +76,8 @@ def emit_structured(data: Any, *, as_json: bool, as_yaml: bool) -> bool:
     fmt = default_structured_format(as_json=as_json, as_yaml=as_yaml)
     if not fmt:
         return False
+    if fmt == "brief":
+        fmt = "yaml"  # only posts have a brief form; everything else is short as YAML
     payload = _normalize_success_payload(data)
     if fmt == "json":
         click.echo(json.dumps(payload, ensure_ascii=False, indent=2))

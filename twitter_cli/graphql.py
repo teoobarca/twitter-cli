@@ -90,6 +90,23 @@ def _qid_cache_path() -> Path:
     return Path.home() / ".twitter-cli" / "query_ids_cache.json"
 
 
+# X runs a query by its ID, whatever name stands next to it, so IDs are only taken for operations we
+# know, and never from a file for those sent over POST: there a swapped ID could name a write.
+_QUERY_ID = re.compile(r"[A-Za-z0-9_-]{10,40}")
+_NEVER_FROM_DISK = ("SearchTimeline", "Followers", "Following")
+
+
+def _known_ids(ids: Dict[Any, Any], from_disk: bool = False) -> Dict[str, str]:
+    return {
+        name: qid
+        for name, qid in ids.items()
+        if name in FALLBACK_QUERY_IDS
+        and isinstance(qid, str)
+        and _QUERY_ID.fullmatch(qid)
+        and not (from_disk and name in _NEVER_FROM_DISK)
+    }
+
+
 def _load_disk_query_ids() -> Dict[str, str]:
     """Load non-expired queryIds from disk cache."""
     global _disk_cache_loaded
@@ -107,7 +124,7 @@ def _load_disk_query_ids() -> Dict[str, str]:
             return {}
         qids = payload.get("query_ids", {})
         if isinstance(qids, dict):
-            return {str(k): str(v) for k, v in qids.items() if k and v}
+            return _known_ids(qids, from_disk=True)
     except Exception as exc:
         logger.debug("Failed to load queryId disk cache: %s", exc)
     return {}
@@ -138,11 +155,11 @@ def _save_disk_query_ids(query_ids: Dict[str, str], replace: bool = False) -> No
                     and time.time() - old_created_at <= _QID_CACHE_TTL
                     and isinstance(old.get("query_ids"), dict)
                 ):
-                    existing = {str(k): str(v) for k, v in old["query_ids"].items() if k and v}
+                    existing = _known_ids(old["query_ids"], from_disk=True)
                     created_at = old_created_at
             except Exception:
                 pass
-        existing.update(query_ids)
+        existing.update(_known_ids(query_ids, from_disk=True))
         payload = {"created_at": created_at, "query_ids": existing}
         with _open_owner_only(path) as f:
             json.dump(payload, f, indent=2)
@@ -234,7 +251,7 @@ def _scan_bundles(url_fetch_fn):
     discovered: Dict[str, str] = {}
     op_pattern = re.compile(
         r'queryId:\s*"([A-Za-z0-9_-]+)"[^}]{0,200}'
-        r'operationName:\s*"([^"]+)"'
+        r'operationName:\s*"([^"]+)"(?:,\s*operationType:\s*"(\w+)")?'
     )
     chunk_ref_pattern = re.compile(r'["\'](?:\./)?assets/([A-Za-z0-9._\-]+\.js)["\']')
 
@@ -250,7 +267,9 @@ def _scan_bundles(url_fetch_fn):
         try:
             bundle = url_fetch_fn(script_url)
             for match in op_pattern.finditer(bundle):
-                query_id, operation_name = match.group(1), match.group(2)
+                query_id, operation_name, kind = match.groups()
+                if kind not in (None, "query") or not _known_ids({operation_name: query_id}):
+                    continue
                 _cached_query_ids.setdefault(operation_name, query_id)
                 discovered.setdefault(operation_name, query_id)
 
@@ -323,10 +342,10 @@ def refresh_query_ids(url_fetch_fn):
 
 def _resolve_query_id(operation_name, prefer_fallback=True, url_fetch_fn=None, exclude_ids=None):
     # type: (str, bool, Any, Optional[Collection[str]]) -> str
-    """Resolve queryId using env override, caches, remote sources, and fallbacks."""
+    """Resolve queryId using caches, x.com and fallbacks."""
     excluded = set(exclude_ids) if exclude_ids else set()
 
-    # 2. In-memory cache (populated from disk cache or prior lookups)
+    # 1. In-memory cache (populated from disk cache or prior lookups)
     if not _disk_cache_loaded:
         for op_name, qid in _load_disk_query_ids().items():
             _cached_query_ids.setdefault(op_name, qid)
@@ -335,20 +354,20 @@ def _resolve_query_id(operation_name, prefer_fallback=True, url_fetch_fn=None, e
     if cached and cached not in excluded:
         return cached
 
-    # 3. Fallback constants (when prefer_fallback=True)
+    # 2. Fallback constants (when prefer_fallback=True)
     fallback = FALLBACK_QUERY_IDS.get(operation_name)
     if prefer_fallback and fallback and fallback not in excluded:
         _cached_query_ids[operation_name] = fallback
         return fallback
 
-    # 4. Live resolution: x.com JS bundle scan
+    # 3. Live resolution: x.com JS bundle scan
     if url_fetch_fn:
         _scan_bundles(url_fetch_fn)
         cached = _cached_query_ids.get(operation_name)
         if cached and cached not in excluded:
             return cached
 
-    # 5. Last-resort fallback
+    # 4. Last-resort fallback
     if fallback:
         if fallback not in excluded:
             _cached_query_ids[operation_name] = fallback

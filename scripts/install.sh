@@ -6,8 +6,10 @@ cd "$(dirname "$0")/.."
 env="$HOME/.local/share/twitter-cli/venv"
 rm -f "$HOME/.local/bin/twitter"
 # --no-build: wheels only, each checked against its hash in uv.lock; no build tool is downloaded or run.
-UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-dev --no-install-project --no-build -q
-code="$HOME/.local/share/twitter-cli/code"; mkdir -p "$code"; rm -rf "$code/twitter_cli"
+# Fresh environment and an empty cache, so no earlier local build can slip in instead.
+[[ ! -L "$env" ]] && rm -rf "$env"
+UV_PROJECT_ENVIRONMENT="$env" uv sync --locked --no-config --no-dev --no-install-project --no-build --no-cache -q
+code="$HOME/.local/share/twitter-cli/code"; [[ ! -L "$code" ]] && rm -rf "$code"; mkdir -p "$code"
 git archive HEAD twitter_cli config.yaml | tar -x -C "$code"
 git rev-parse HEAD > "$HOME/.local/share/twitter-cli/COMMIT"
 mkdir -p "$HOME/.local/bin"

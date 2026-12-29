@@ -66,27 +66,27 @@ def test_disk_query_id_cache_preserves_created_at_and_refresh_replaces(monkeypat
 
     old_ts = time.time() - 3600
     cache_file.write_text(
-        json.dumps({"created_at": old_ts, "query_ids": {"OldOp": "OLD1"}}),
+        json.dumps({"created_at": old_ts, "query_ids": {"HomeTimeline": "OLD1OLD1OLD1"}}),
         encoding="utf-8",
     )
 
     # Incremental save must NOT reset created_at (prevents immortal stale entries).
-    graphql._save_disk_query_ids({"NewOp": "NEW1"})
+    graphql._save_disk_query_ids({"Bookmarks": "NEW1NEW1NEW1"})
     saved = json.loads(cache_file.read_text(encoding="utf-8"))
     assert saved["created_at"] == pytest.approx(old_ts, abs=1.0)
-    assert saved["query_ids"] == {"OldOp": "OLD1", "NewOp": "NEW1"}
+    assert saved["query_ids"] == {"HomeTimeline": "OLD1OLD1OLD1", "Bookmarks": "NEW1NEW1NEW1"}
 
     # refresh_query_ids must replace old entries and reset created_at.
     def fake_fetch(url: str, headers=None) -> str:
         if url == "https://x.com/i/jf/":
             return '<script src="https://abs.twimg.com/x-web/x-web/assets/index-abc.js"></script>'
-        return 'queryId:"FRESH1",operationName:"FreshOp"'
+        return 'queryId:"FRESH1FRESH1",operationName:"UserTweets"'
 
     refreshed = graphql.refresh_query_ids(fake_fetch)
-    assert refreshed == {"FreshOp": "FRESH1"}
+    assert refreshed == {"UserTweets": "FRESH1FRESH1"}
     reloaded = json.loads(cache_file.read_text(encoding="utf-8"))
-    assert "OldOp" not in reloaded["query_ids"]
-    assert reloaded["query_ids"] == {"FreshOp": "FRESH1"}
+    assert "HomeTimeline" not in reloaded["query_ids"]
+    assert reloaded["query_ids"] == {"UserTweets": "FRESH1FRESH1"}
     assert reloaded["created_at"] > old_ts
 
 

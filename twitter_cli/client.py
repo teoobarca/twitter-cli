@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, cast
 
 import bs4
+import certifi
 from curl_cffi import requests as _cffi_requests
 from x_client_transaction import ClientTransaction
 from x_client_transaction.utils import generate_headers as _gen_ct_headers, get_ondemand_file_url
@@ -41,6 +42,7 @@ from .exceptions import (
     TwitterAPIError,
 )
 from .graphql import (
+    FALLBACK_QUERY_IDS,
     FEATURES,
     _build_graphql_url,
     _invalidate_query_id,
@@ -68,23 +70,38 @@ _cffi_session = None
 
 TimelineInstructionGetter = Callable[[Any], Any]
 
+# Hard safety ceiling to prevent runaway fetches, also for an explicit --max.
+_ABSOLUTE_MAX_COUNT = 1000
+
 # X serves these lists over POST; every other POST would change the account.
-_READ_OVER_POST = frozenset({"SearchTimeline", "Followers", "Following"})
+_READ_OVER_POST = ("SearchTimeline", "Followers", "Following")
+_GRAPHQL_PATH = re.compile(r"/i/api/graphql/([A-Za-z0-9_-]+)/([A-Za-z]+)")
+_READ_PATHS = ("/i/api/1.1/account/multi/list.json", "/i/api/1.1/account/settings.json", "/home")
 
 
 def _assert_read_only(url, method):
     # type: (str, str) -> None
-    """The one gate every request with the login passes: x.com only, and nothing that writes."""
+    """x.com only, and only the listed reads: everything else is refused, not just known writes."""
     parts = urllib.parse.urlsplit(url)
-    if parts.scheme != "https" or parts.netloc != "x.com":
+    if parts.scheme != "https" or parts.netloc != "x.com" or re.search(r"[\s\\]", url):
         raise TwitterAPIError(0, "Refused: the login is only sent to https://x.com")
-    operation = parts.path.rsplit("/", 1)[-1]
-    if method != "GET" and not (parts.path.startswith("/i/api/graphql/") and operation in _READ_OVER_POST):
-        raise TwitterAPIError(0, "Refused: %s %s is not a read, and this tool only reads" % (method, operation))
+    query = _GRAPHQL_PATH.fullmatch(parts.path)
+    operation = query.group(2) if query else ""
+    if method == "GET" and (operation in FALLBACK_QUERY_IDS or parts.path in _READ_PATHS):
+        return
+    if method == "POST" and operation in _READ_OVER_POST:
+        return
+    raise TwitterAPIError(0, "Refused: %s %s is not a known read, and this tool only reads" % (method, parts.path[:80]))
 
-# Hard safety ceiling to prevent runaway fetches; explicit --max on user lists
-# is honoured up to here (issue #50).
-_ABSOLUTE_MAX_COUNT = 1000
+
+def _signed_send(method, url, headers, body=None, timeout=30):
+    # type: (str, str, Dict[str, str], Any, int) -> Any
+    """The only place a request with the login leaves from: past the gate, never redirected."""
+    _assert_read_only(url, method)
+    session = _get_cffi_session()
+    if method == "POST":
+        return session.post(url, headers=headers, json=body, timeout=timeout, allow_redirects=False)
+    return session.get(url, headers=headers, timeout=timeout, allow_redirects=False)
 
 
 # ── Session management ───────────────────────────────────────────────────
@@ -128,6 +145,7 @@ def _get_cffi_session():
         _cffi_session = _cffi_requests.Session(
             impersonate=cast(Any, target),
             discard_cookies=True,  # the login travels only in headers this code builds, never in a jar
+            verify=cast(Any, certifi.where()),  # not a certificate file named by the environment
             trust_env=False,  # never route the login through a proxy from the environment
         )
         logger.info("curl_cffi impersonating %s", target)
@@ -1131,17 +1149,10 @@ class TwitterClient:
         """
         _assert_read_only(url, method)
         headers = self._build_headers(url=url, method=method)
-        session = _get_cffi_session()
-        json_body = body  # curl_cffi handles JSON serialization
 
         for attempt in range(self._max_retries + 1):
             try:
-                if method == "POST":
-                    response = session.post(
-                        url, headers=headers, json=json_body, timeout=30, allow_redirects=False,
-                    )
-                else:
-                    response = session.get(url, headers=headers, timeout=30, allow_redirects=False)
+                response = _signed_send(method, url, headers, body)
 
                 status_code = response.status_code
                 if status_code == 429 and attempt < self._max_retries:
@@ -1153,14 +1164,14 @@ class TwitterClient:
                     time.sleep(wait)
                     continue
                 if status_code >= 400:
-                    message = "Twitter API error %d: %s" % (status_code, response.text[:500])
+                    message = "Twitter API error %d: %s" % (status_code, self._redact(response.text[:500]))
                     raise TwitterAPIError(status_code, message)
 
                 payload = response.text
             except TwitterAPIError:
                 raise
             except Exception as exc:
-                raise TwitterAPIError(0, "Twitter API network error: %s" % exc)
+                raise TwitterAPIError(0, "Twitter API network error: %s" % self._redact(str(exc)))
 
             try:
                 parsed = json.loads(payload)
@@ -1203,6 +1214,14 @@ class TwitterClient:
 
         # Should not be reached, but just in case
         raise TwitterAPIError(429, "Rate limited after %d retries" % self._max_retries)
+
+    def _redact(self, text):
+        # type: (str) -> str
+        """Error text comes from outside; make sure it never repeats the login."""
+        for secret in (getattr(self, "_auth_token", ""), getattr(self, "_ct0", "")):
+            if secret:
+                text = text.replace(secret, "[login]")
+        return text
 
     # ── Internal: Anti-detection / headers ───────────────────────────
 
@@ -1308,9 +1327,12 @@ class TwitterClient:
 
             for bootstrap_url, req_headers, is_authenticated in candidates:
                 try:
-                    resp = cffi_session.get(
-                        bootstrap_url, headers=req_headers, timeout=10, allow_redirects=not is_authenticated,
-                    )
+                    if is_authenticated:
+                        resp = _signed_send("GET", bootstrap_url, req_headers, timeout=10)
+                    else:
+                        resp = cffi_session.get(
+                            bootstrap_url, headers=req_headers, timeout=10, allow_redirects=False,
+                        )
                     resp_status = getattr(resp, "status_code", 200)
                     if isinstance(resp_status, int) and resp_status >= 400:
                         raise ValueError("HTTP %s from %s" % (resp_status, bootstrap_url))
@@ -1321,7 +1343,7 @@ class TwitterClient:
 
                     # Fetch ondemand JS bundle without session cookies (CDN asset).
                     ondemand_file = cffi_session.get(
-                        ondemand_url, headers=base_headers, timeout=10,
+                        ondemand_url, headers=base_headers, timeout=10, allow_redirects=False,
                     )
                     ondemand_status = getattr(ondemand_file, "status_code", 200)
                     if isinstance(ondemand_status, int) and ondemand_status >= 400:

@@ -90,7 +90,7 @@ def test_format_env_rich(monkeypatch) -> None:
 def test_format_auto_non_tty(monkeypatch) -> None:
     monkeypatch.setenv("OUTPUT", "auto")
     monkeypatch.setattr("sys.stdout", type("FakeStdout", (), {"isatty": lambda self: False})())
-    assert default_structured_format(as_json=False, as_yaml=False) == "yaml"
+    assert default_structured_format(as_json=False, as_yaml=False) == "brief"
 
 
 # ── use_rich_output ──────────────────────────────────────────────────────
