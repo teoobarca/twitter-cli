@@ -8,7 +8,7 @@ rm -f "$HOME/.local/bin/twitter"
 # --no-build: wheels only, each checked against its hash in uv.lock; no build tool is downloaded or run.
 # Fresh environment and an empty cache, so no earlier local build can slip in instead.
 [[ ! -L "$env" ]] && rm -rf "$env"
-UV_PROJECT_ENVIRONMENT="$env" uv sync --locked --no-config --no-dev --no-install-project --no-build --no-cache -q
+UV_PROJECT_ENVIRONMENT="$env" uv sync --frozen --no-config --no-dev --no-install-project --no-build --no-cache -q
 code="$HOME/.local/share/twitter-cli/code"; [[ ! -L "$code" ]] && rm -rf "$code"; mkdir -p "$code"
 git archive HEAD twitter_cli config.yaml | tar -x -C "$code"
 git rev-parse HEAD > "$HOME/.local/share/twitter-cli/COMMIT"
