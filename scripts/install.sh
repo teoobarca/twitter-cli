@@ -17,7 +17,7 @@ cat > "$HOME/.local/bin/twitter" <<'RUN'
 #!/bin/bash
 root="$HOME/.local/share/twitter-cli"
 # -I: ignore PYTHON* variables, the current folder and user packages.
-exec "$root/venv/bin/python" -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from twitter_cli.cli import cli; cli(prog_name="twitter")' "$root/code" "$@"
+exec "$root/venv/bin/python" -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from twitter_cli.desktop import main; main(sys.argv[1], sys.argv[2:])' "$root/code" "$HOME/.local/bin/twitter" "$@"
 RUN
 chmod +x "$HOME/.local/bin/twitter"
 "$HOME/.local/bin/twitter" --version

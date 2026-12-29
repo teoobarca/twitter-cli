@@ -28,6 +28,9 @@ twitter doctor        # ends with "Signed in as @you"
 macOS may ask once for access to "Chrome Safe Storage". That is the key Chrome encrypts its cookies with. Another
 Chrome profile: `export TWITTER_CHROME_PROFILE="Profile 2"`.
 
+Works from ssh and background services too: macOS gives the key only to the logged-in desktop, so the command runs
+there and hands back its output. Someone has to be logged in on that Mac.
+
 ## Commands
 
 | I want | Command |
