@@ -25,7 +25,7 @@ error:
 ## Notes
 
 - `--yaml` and `--json` both use this envelope
-- non-TTY stdout defaults to YAML
+- in a pipe, posts default to brief text and everything else to YAML; `--json` or `--yaml` always gives the envelope
 - tweet and user lists are returned under `data`
 - timeline-style list commands (`feed`, `bookmarks`, `list`, `tweet`) may also return `pagination.nextCursor`
 - `lists` returns up to ten pages of owned and followed Lists in `data`, without suggestions. Each entry includes `id` (string), `name`, `description`, `memberCount`, `subscriberCount`, and `private` (boolean).
@@ -34,7 +34,6 @@ error:
 - `doctor` returns `data.checks` (metadata only — never emits cookies or tokens)
 - `status` returns `data.authenticated` plus `data.user`
 - `whoami` returns `data.user`
-- write commands (`post`, `reply`, `quote`, `article-publish`, etc.) also support explicit `--json` / `--yaml`
 
 ## Tweet & Media Fields
 
@@ -68,5 +67,4 @@ Common structured error codes:
 - `rate_limited`
 - `network_error`
 - `query_id_error`
-- `media_upload_error`
 - `api_error`
