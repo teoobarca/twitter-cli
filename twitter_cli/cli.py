@@ -18,24 +18,12 @@ Read commands:
     twitter followers <handle>        # followers list
     twitter following <handle>        # following list
     twitter whoami                    # current user profile
-
-Write commands:
-    twitter post "text"               # post a tweet
-    twitter post "text" -i photo.jpg  # post with image(s)
-    twitter reply <id> "text"         # reply to a tweet
-    twitter quote <id> "text"         # quote-tweet
-    twitter delete <id>               # delete a tweet
-    twitter like/unlike <id>          # like/unlike
-    twitter bookmark/unbookmark <id>  # bookmark/unbookmark
-    twitter retweet/unretweet <id>    # retweet/unretweet
-    twitter follow/unfollow <handle>  # follow/unfollow
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import mimetypes
 import re
 import sys
 import time
@@ -51,8 +39,7 @@ from rich.text import Text
 import yaml
 
 from . import __version__
-from .article import article_markdown_to_content_state
-from .auth import get_cookies, load_from_env
+from .auth import get_cookies, verify_cookies
 from .cache import resolve_cached_tweet, save_tweet_cache
 from .exceptions import InvalidInputError, TwitterError
 try:
@@ -100,8 +87,6 @@ TweetList = List[Tweet]
 FetchTweets = Callable[[int], TweetList]
 OptionalPath = Optional[str]
 StructuredMode = Optional[str]
-WritePayload = Dict[str, Any]
-WriteOperation = Callable[[TwitterClient], WritePayload]
 
 logger = logging.getLogger(__name__)
 console = Console(stderr=True)
@@ -170,9 +155,6 @@ def _get_client(config=None, quiet=False):
         rate_limit_config,
         cookie_string=cookies.get("cookie_string"),
     )
-
-
-
 
 
 def _error_code_from_exc(exc: Exception) -> str:
@@ -278,31 +260,6 @@ def _handle_structured_runtime_error(
     ):
         raise SystemExit(1) from None
     _exit_with_error(exc)
-
-
-def _run_write_command(
-    *,
-    as_json: bool,
-    as_yaml: bool,
-    operation: WriteOperation,
-    progress_lines: Optional[List[str]] = None,
-    success_lines: Optional[List[str]] = None,
-    error_details: Optional[Dict[str, Any]] = None,
-) -> Optional[WritePayload]:
-    mode = _structured_mode(as_json=as_json, as_yaml=as_yaml)
-    try:
-        client = _get_client(load_config())
-        _print_lines(progress_lines or [], mode)
-        payload = operation(client)
-    except (TwitterError, RuntimeError) as exc:
-        _handle_structured_runtime_error(exc, mode=mode, details=error_details)
-        return None
-
-    if _emit_mode_payload(payload, mode):
-        return payload
-
-    _print_lines(success_lines or ["[green]✅ Done.[/green]"], mode)
-    return payload
 
 
 @click.group()
@@ -1105,68 +1062,6 @@ def article(ctx, tweet_id, as_json, as_yaml, as_markdown, output_file):
     console.print()
 
 
-@cli.command(name="article-publish")
-@click.argument("markdown_file", type=click.Path(exists=True, dir_okay=False))
-@click.option("--title", "-t", required=True, help="Article title.")
-@click.option("--draft", is_flag=True, help="Create a draft without publishing.")
-@structured_output_options
-def article_publish(markdown_file, title, draft, as_json, as_yaml):
-    # type: (str, str, bool, bool, bool) -> None
-    """Publish an X Article from a Markdown file."""
-    mode = _structured_mode(as_json=as_json, as_yaml=as_yaml)
-    clean_title = title.strip()
-    if not clean_title:
-        _handle_structured_runtime_error(
-            InvalidInputError("Article --title must not be empty."),
-            mode=mode,
-            details={"action": "article_publish", "draft": draft},
-        )
-        return
-
-    try:
-        markdown = Path(markdown_file).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        _handle_structured_runtime_error(
-            InvalidInputError("Failed to read UTF-8 Markdown file %s: %s" % (markdown_file, exc)),
-            mode=mode,
-            details={"action": "article_publish", "title": clean_title, "draft": draft},
-        )
-        return
-
-    if not markdown.strip():
-        _handle_structured_runtime_error(
-            InvalidInputError("Markdown file %s is empty." % markdown_file),
-            mode=mode,
-            details={"action": "article_publish", "title": clean_title, "draft": draft},
-        )
-        return
-
-    content_state = article_markdown_to_content_state(markdown)
-
-    def operation(client: TwitterClient) -> WritePayload:
-        result = client.create_article(clean_title, content_state, publish=not draft)
-        return {
-            "success": True,
-            "action": "article_publish",
-            "id": result["id"],
-            "title": result["title"],
-            "url": result["url"],
-            "published": result["published"],
-        }
-
-    action = "Creating article draft" if draft else "Publishing article"
-    payload = _run_write_command(
-        as_json=as_json,
-        as_yaml=as_yaml,
-        operation=operation,
-        progress_lines=["📝 %s..." % action],
-        success_lines=["[green]✅ Article %s![/green]" % ("draft created" if draft else "published")],
-        error_details={"action": "article_publish", "title": clean_title, "draft": draft},
-    )
-    if payload and not mode:
-        console.print("🔗 %s" % payload["url"])
-
-
 @cli.command(name="lists")
 @structured_output_options
 @click.pass_context
@@ -1317,227 +1212,6 @@ def following(screen_name, max_count, as_json, as_yaml):
 
 # ── Write commands ──────────────────────────────────────────────────────
 
-_MAX_IMAGES = 4  # Twitter allows up to 4 images per tweet
-_MAX_VIDEOS = 1  # X allows 1 video per tweet (or up to 4 images, not both)
-_ALLOWED_IMAGE_MIMES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
-_ALLOWED_VIDEO_MIMES = {"video/mp4", "video/quicktime", "video/webm"}
-
-
-def _validate_media_paths(image_paths, video_paths):
-    # type: (tuple, tuple) -> None
-    """Validate media counts, non-mixing, and MIME class before authenticating."""
-    if len(image_paths) > _MAX_IMAGES:
-        raise click.UsageError("Too many images: max %d, got %d" % (_MAX_IMAGES, len(image_paths)))
-    if len(video_paths) > _MAX_VIDEOS:
-        raise click.UsageError(
-            "Too many videos: max %d, got %d (X allows 1 video per tweet)" % (_MAX_VIDEOS, len(video_paths))
-        )
-    if image_paths and video_paths:
-        raise click.UsageError("Attach images OR a video, not both (X allows one media type per tweet)")
-    for path in image_paths:
-        mime = mimetypes.guess_type(path)[0] or ""
-        if mime not in _ALLOWED_IMAGE_MIMES:
-            raise click.UsageError(
-                "Unsupported image format for --image %s: %s (supported: jpeg, png, gif, webp)"
-                % (path, mime or "unknown")
-            )
-    for path in video_paths:
-        mime = mimetypes.guess_type(path)[0] or ""
-        if mime not in _ALLOWED_VIDEO_MIMES:
-            raise click.UsageError(
-                "Unsupported video format for --video %s: %s (supported: mp4, mov, webm)"
-                % (path, mime or "unknown")
-            )
-
-
-def _upload_images(client, image_paths, video_paths=None, rich_output=True):
-    # type: (TwitterClient, tuple, Optional[tuple], bool) -> list
-    """Upload images or a video and return list of media_id strings."""
-    image_paths = tuple(image_paths or ())
-    video_paths = tuple(video_paths or ())
-    if not image_paths and not video_paths:
-        return []
-    _validate_media_paths(image_paths, video_paths)
-    media_ids = []
-    total = len(image_paths) + len(video_paths)
-    for i, path in enumerate(image_paths, 1):
-        if rich_output:
-            console.print("📤 Uploading image %d/%d: %s" % (i, total, path))
-        media_ids.append(client.upload_media(path))
-    for i, path in enumerate(video_paths, 1):
-        if rich_output:
-            console.print("🎥 Uploading video %d/%d: %s" % (i, total, path))
-        media_ids.append(client.upload_media(path))
-    return media_ids
-
-
-def _normalize_tweet_id_guarded(tweet_id, *, mode, details):
-    # type: (str, StructuredMode, Dict[str, Any]) -> Optional[str]
-    """Normalize a tweet ID/URL, emitting structured errors on invalid input."""
-    try:
-        return _normalize_tweet_id(tweet_id)
-    except (TwitterError, RuntimeError) as exc:
-        _handle_structured_runtime_error(exc, mode=mode, details=details)
-        return None
-
-
-def _write_action(emoji, action_desc, client_method, tweet_id, as_json=False, as_yaml=False):
-    # type: (str, str, str, str, bool, bool) -> None
-    """Generic write action helper to reduce CLI command boilerplate.
-
-    Emits structured JSON/YAML when piped or when OUTPUT env is set.
-    """
-    action_name = action_desc.lower().replace(" ", "_")
-    mode = _structured_mode(as_json=as_json, as_yaml=as_yaml)
-    normalized_id = _normalize_tweet_id_guarded(
-        tweet_id,
-        mode=mode,
-        details={"action": action_name, "id": tweet_id},
-    )
-    if normalized_id is None:
-        return
-
-    def operation(client: TwitterClient) -> WritePayload:
-        getattr(client, client_method)(normalized_id)
-        return {"success": True, "action": action_name, "id": normalized_id}
-
-    _run_write_command(
-        as_json=as_json,
-        as_yaml=as_yaml,
-        operation=operation,
-        progress_lines=["%s %s %s..." % (emoji, action_desc, normalized_id)],
-        success_lines=["[green]✅ Done.[/green]"],
-        error_details={"action": action_name, "id": normalized_id},
-    )
-
-
-@cli.command()
-@click.argument("text")
-@click.option("--reply-to", "-r", default=None, help="Reply to this tweet ID.")
-@click.option("--image", "-i", "images", multiple=True, type=click.Path(exists=True, dir_okay=False), help="Attach image (up to 4). Repeatable.")
-@click.option("--video", "-V", "videos", multiple=True, type=click.Path(exists=True, dir_okay=False), help="Attach video (max 1; mp4/mov/webm up to 512 MB).")
-@structured_output_options
-def post(text, reply_to, images, videos, as_json, as_yaml):
-    # type: (str, Optional[str], tuple, tuple, bool, bool) -> None
-    """Post a new tweet. TEXT is the tweet content.
-
-    Attach images with --image / -i (up to 4), or one video with --video / -V:
-
-    \b
-      twitter post "Hello!" --image photo.jpg
-      twitter post "Gallery" -i a.png -i b.png -i c.jpg
-      twitter post "Clip:" --video clip.mp4
-    """
-    _validate_media_paths(images, videos)
-    mode = _structured_mode(as_json=as_json, as_yaml=as_yaml)
-    normalized_reply_to = None
-    if reply_to:
-        normalized_reply_to = _normalize_tweet_id_guarded(
-            reply_to, mode=mode, details={"action": "post", "replyTo": reply_to}
-        )
-        if normalized_reply_to is None:
-            return
-    action = "Replying to %s" % normalized_reply_to if normalized_reply_to else "Posting tweet"
-    rich_output = not mode
-
-    def operation(client: TwitterClient) -> WritePayload:
-        media_ids = _upload_images(client, images, video_paths=videos, rich_output=rich_output)
-        tweet_id = client.create_tweet(text, reply_to_id=normalized_reply_to, media_ids=media_ids or None)
-        return {"success": True, "action": "post", "id": tweet_id, "url": "https://x.com/i/status/%s" % tweet_id}
-
-    payload = _run_write_command(
-        as_json=as_json,
-        as_yaml=as_yaml,
-        operation=operation,
-        progress_lines=["✏️  %s..." % action],
-        success_lines=["[green]✅ Tweet posted![/green]"],
-        error_details={"action": "post", "replyTo": normalized_reply_to},
-    )
-    if payload and not mode:
-        console.print("🔗 %s" % payload["url"])
-
-
-@cli.command(name="reply")
-@click.argument("tweet_id")
-@click.argument("text")
-@click.option("--image", "-i", "images", multiple=True, type=click.Path(exists=True, dir_okay=False), help="Attach image (up to 4). Repeatable.")
-@click.option("--video", "-V", "videos", multiple=True, type=click.Path(exists=True, dir_okay=False), help="Attach video (max 1; mp4/mov/webm up to 512 MB).")
-@structured_output_options
-def reply_tweet(tweet_id, text, images, videos, as_json, as_yaml):
-    # type: (str, str, tuple, tuple, bool, bool) -> None
-    """Reply to a tweet. TWEET_ID is the tweet to reply to, TEXT is the reply content."""
-    _validate_media_paths(images, videos)
-    mode = _structured_mode(as_json=as_json, as_yaml=as_yaml)
-    normalized_id = _normalize_tweet_id_guarded(
-        tweet_id, mode=mode, details={"action": "reply", "replyTo": tweet_id}
-    )
-    if normalized_id is None:
-        return
-    rich_output = not mode
-
-    def operation(client: TwitterClient) -> WritePayload:
-        media_ids = _upload_images(client, images, video_paths=videos, rich_output=rich_output)
-        new_id = client.create_tweet(text, reply_to_id=normalized_id, media_ids=media_ids or None)
-        return {
-            "success": True,
-            "action": "reply",
-            "id": new_id,
-            "replyTo": normalized_id,
-            "url": "https://x.com/i/status/%s" % new_id,
-        }
-
-    payload = _run_write_command(
-        as_json=as_json,
-        as_yaml=as_yaml,
-        operation=operation,
-        progress_lines=["💬 Replying to %s..." % normalized_id],
-        success_lines=["[green]✅ Reply posted![/green]"],
-        error_details={"action": "reply", "replyTo": normalized_id},
-    )
-    if payload and not mode:
-        console.print("🔗 %s" % payload["url"])
-
-
-@cli.command(name="quote")
-@click.argument("tweet_id")
-@click.argument("text")
-@click.option("--image", "-i", "images", multiple=True, type=click.Path(exists=True, dir_okay=False), help="Attach image (up to 4). Repeatable.")
-@click.option("--video", "-V", "videos", multiple=True, type=click.Path(exists=True, dir_okay=False), help="Attach video (max 1; mp4/mov/webm up to 512 MB).")
-@structured_output_options
-def quote_tweet(tweet_id, text, images, videos, as_json, as_yaml):
-    # type: (str, str, tuple, tuple, bool, bool) -> None
-    """Quote-tweet a tweet. TWEET_ID is the tweet to quote, TEXT is the commentary."""
-    _validate_media_paths(images, videos)
-    mode = _structured_mode(as_json=as_json, as_yaml=as_yaml)
-    normalized_id = _normalize_tweet_id_guarded(
-        tweet_id, mode=mode, details={"action": "quote", "quotedId": tweet_id}
-    )
-    if normalized_id is None:
-        return
-    rich_output = not mode
-
-    def operation(client: TwitterClient) -> WritePayload:
-        media_ids = _upload_images(client, images, video_paths=videos, rich_output=rich_output)
-        new_id = client.quote_tweet(normalized_id, text, media_ids=media_ids or None)
-        return {
-            "success": True,
-            "action": "quote",
-            "id": new_id,
-            "quotedId": normalized_id,
-            "url": "https://x.com/i/status/%s" % new_id,
-        }
-
-    payload = _run_write_command(
-        as_json=as_json,
-        as_yaml=as_yaml,
-        operation=operation,
-        progress_lines=["🔄 Quoting tweet %s..." % normalized_id],
-        success_lines=["[green]✅ Quote tweet posted![/green]"],
-        error_details={"action": "quote", "quotedId": normalized_id},
-    )
-    if payload and not mode:
-        console.print("🔗 %s" % payload["url"])
-
 
 @cli.command(name="status")
 @structured_output_options
@@ -1584,136 +1258,6 @@ def whoami(as_json, as_yaml):
     if not emit_structured(success_payload({"user": _agent_user_profile(profile)}), as_json=as_json, as_yaml=as_yaml):
         console.print()
         print_user_profile(profile, console)
-
-
-@cli.command(name="follow")
-@click.argument("screen_name")
-@structured_output_options
-def follow_user(screen_name, as_json, as_yaml):
-    # type: (str, bool, bool) -> None
-    """Follow a user. SCREEN_NAME is the @handle (without @)."""
-    screen_name = screen_name.lstrip("@")
-
-    def operation(client: TwitterClient) -> WritePayload:
-        user_id = client.resolve_user_id(screen_name)
-        client.follow_user(user_id)
-        return {"success": True, "action": "follow", "screenName": screen_name, "userId": user_id}
-
-    _run_write_command(
-        as_json=as_json,
-        as_yaml=as_yaml,
-        operation=operation,
-        progress_lines=["👤 Looking up @%s..." % screen_name, "➕ Following @%s..." % screen_name],
-        success_lines=["[green]✅ Now following @%s[/green]" % screen_name],
-        error_details={"action": "follow", "screenName": screen_name},
-    )
-
-
-@cli.command(name="unfollow")
-@click.argument("screen_name")
-@structured_output_options
-def unfollow_user(screen_name, as_json, as_yaml):
-    # type: (str, bool, bool) -> None
-    """Unfollow a user. SCREEN_NAME is the @handle (without @)."""
-    screen_name = screen_name.lstrip("@")
-
-    def operation(client: TwitterClient) -> WritePayload:
-        user_id = client.resolve_user_id(screen_name)
-        client.unfollow_user(user_id)
-        return {"success": True, "action": "unfollow", "screenName": screen_name, "userId": user_id}
-
-    _run_write_command(
-        as_json=as_json,
-        as_yaml=as_yaml,
-        operation=operation,
-        progress_lines=["👤 Looking up @%s..." % screen_name, "➖ Unfollowing @%s..." % screen_name],
-        success_lines=["[green]✅ Unfollowed @%s[/green]" % screen_name],
-        error_details={"action": "unfollow", "screenName": screen_name},
-    )
-
-
-@cli.command(name="delete")
-@click.argument("tweet_id")
-@click.confirmation_option(prompt="Are you sure you want to delete this tweet?")
-@structured_output_options
-def delete_tweet(tweet_id, as_json, as_yaml):
-    # type: (str, bool, bool) -> None
-    """Delete a tweet. TWEET_ID is the numeric tweet ID."""
-    _write_action("🗑️", "Deleting tweet", "delete_tweet", tweet_id, as_json=as_json, as_yaml=as_yaml)
-
-
-@cli.command()
-@click.argument("tweet_id")
-@structured_output_options
-def like(tweet_id, as_json, as_yaml):
-    # type: (str, bool, bool) -> None
-    """Like a tweet. TWEET_ID is the numeric tweet ID."""
-    _write_action("❤️", "Liking tweet", "like_tweet", tweet_id, as_json=as_json, as_yaml=as_yaml)
-
-
-@cli.command()
-@click.argument("tweet_id")
-@structured_output_options
-def unlike(tweet_id, as_json, as_yaml):
-    # type: (str, bool, bool) -> None
-    """Unlike a tweet. TWEET_ID is the numeric tweet ID."""
-    _write_action("💔", "Unliking tweet", "unlike_tweet", tweet_id, as_json=as_json, as_yaml=as_yaml)
-
-
-@cli.command()
-@click.argument("tweet_id")
-@structured_output_options
-def retweet(tweet_id, as_json, as_yaml):
-    # type: (str, bool, bool) -> None
-    """Retweet a tweet. TWEET_ID is the numeric tweet ID."""
-    _write_action("🔄", "Retweeting", "retweet", tweet_id, as_json=as_json, as_yaml=as_yaml)
-
-
-@cli.command()
-@click.argument("tweet_id")
-@structured_output_options
-def unretweet(tweet_id, as_json, as_yaml):
-    # type: (str, bool, bool) -> None
-    """Undo a retweet. TWEET_ID is the numeric tweet ID."""
-    _write_action("🔄", "Undoing retweet", "unretweet", tweet_id, as_json=as_json, as_yaml=as_yaml)
-
-
-@cli.command()
-@click.argument("tweet_id")
-@structured_output_options
-def favorite(tweet_id, as_json, as_yaml):
-    # type: (str, bool, bool) -> None
-    """Bookmark (favorite) a tweet. TWEET_ID is the numeric tweet ID."""
-    _write_action("🔖", "Bookmarking tweet", "bookmark_tweet", tweet_id, as_json=as_json, as_yaml=as_yaml)
-
-
-@cli.command()
-@click.argument("tweet_id")
-@structured_output_options
-def bookmark(tweet_id, as_json, as_yaml):
-    # type: (str, bool, bool) -> None
-    """Bookmark a tweet. TWEET_ID is the numeric tweet ID."""
-    _write_action("🔖", "Bookmarking tweet", "bookmark_tweet", tweet_id, as_json=as_json, as_yaml=as_yaml)
-
-
-@cli.command()
-@click.argument("tweet_id")
-@structured_output_options
-def unfavorite(tweet_id, as_json, as_yaml):
-    # type: (str, bool, bool) -> None
-    """Remove a tweet from bookmarks (unfavorite). TWEET_ID is the numeric tweet ID."""
-    _write_action("🔖", "Removing bookmark", "unbookmark_tweet", tweet_id, as_json=as_json, as_yaml=as_yaml)
-
-
-@cli.command()
-@click.argument("tweet_id")
-@structured_output_options
-def unbookmark(tweet_id, as_json, as_yaml):
-    # type: (str, bool, bool) -> None
-    """Remove a tweet from bookmarks. TWEET_ID is the numeric tweet ID."""
-    _write_action("🔖", "Removing bookmark", "unbookmark_tweet", tweet_id, as_json=as_json, as_yaml=as_yaml)
-
-
 
 
 @cli.command(name="news")
@@ -1793,21 +1337,13 @@ def doctor(refresh, as_json, as_yaml):
         "message": str(resolved_cfg) if resolved_cfg else "built-in defaults",
     })
 
-    # 3. Auth presence (metadata only — never reveal cookie values)
-    env_cookies = load_from_env()
-    if env_cookies:
-        source = "env:cookie_string" if env_cookies.get("cookie_string") else "env:tokens"
-        checks.append({
-            "category": "auth",
-            "status": "pass",
-            "message": "Credentials present (%s)" % source,
-        })
-    else:
-        checks.append({
-            "category": "auth",
-            "status": "warning",
-            "message": "No env credentials set; commands will attempt browser cookie extraction",
-        })
+    # 3. Login (never reveals cookie values)
+    try:
+        cookies = get_cookies()
+        name = verify_cookies(cookies["auth_token"], cookies["ct0"], cookies["cookie_string"]).get("screen_name")
+        checks.append({"category": "auth", "status": "pass", "message": "Signed in as @%s" % (name or "?")})
+    except (TwitterError, RuntimeError) as exc:
+        checks.append({"category": "auth", "status": "error", "message": str(exc)})
 
     # 4. Transaction cache status
     ct_path = Path(

@@ -97,7 +97,7 @@ def test_cli_option_and_config_set_time_style(monkeypatch) -> None:
     from twitter_cli.cli import cli
 
     set_time_style("relative")
-    result = CliRunner().invoke(cli, ["--time", "absolute", "post"])
+    result = CliRunner().invoke(cli, ["--time", "absolute", "completion", "no-such-shell"])
     assert result.exit_code != 0
     assert get_time_style() == "absolute"
 
@@ -109,5 +109,5 @@ def test_cli_option_and_config_set_time_style(monkeypatch) -> None:
     }
     monkeypatch.setattr(cli_module, "load_config", lambda: fake)
     set_time_style("relative")
-    CliRunner().invoke(cli, ["post"])
+    CliRunner().invoke(cli, ["completion", "no-such-shell"])
     assert get_time_style() == "iso"

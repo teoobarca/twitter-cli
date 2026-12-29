@@ -88,5 +88,6 @@ def test_safety_ceiling_still_applies(monkeypatch, caplog) -> None:
     assert "exceeds the safety ceiling" in caplog.text
 
 
-def test_ceiling_is_large_enough_for_real_accounts() -> None:
-    assert _ABSOLUTE_MAX_COUNT >= 5000
+def test_ceiling_stays_small() -> None:
+    # This fork reads as one person would, never as a crawler.
+    assert _ABSOLUTE_MAX_COUNT == 1000

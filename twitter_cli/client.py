@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import logging
 import math
-import mimetypes
 import os
 import random
 import re
@@ -39,18 +37,15 @@ from .constants import (
     sync_chrome_version,
 )
 from .exceptions import (
-    MediaUploadError,
     NotFoundError,
     TwitterAPIError,
 )
 from .graphql import (
-    ARTICLE_FEATURES,
     FEATURES,
     _build_graphql_url,
     _invalidate_query_id,
     _resolve_query_id,
     _update_features_from_html,
-    operation_features,
 )
 from .models import BookmarkFolder, TwitterList, UserProfile
 from .parser import (
@@ -60,7 +55,6 @@ from .parser import (
     parse_tweet_result,
     parse_user_result,
 )
-from .text import CREATE_NOTE_TWEET_OPERATION, tweet_create_route
 
 if TYPE_CHECKING:
     from typing import Dict, List, Optional, Set, Tuple  # noqa: F401
@@ -74,9 +68,23 @@ _cffi_session = None
 
 TimelineInstructionGetter = Callable[[Any], Any]
 
+# X serves these lists over POST; every other POST would change the account.
+_READ_OVER_POST = frozenset({"SearchTimeline", "Followers", "Following"})
+
+
+def _assert_read_only(url, method):
+    # type: (str, str) -> None
+    """The one gate every request with the login passes: x.com only, and nothing that writes."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or parts.netloc != "x.com":
+        raise TwitterAPIError(0, "Refused: the login is only sent to https://x.com")
+    operation = parts.path.rsplit("/", 1)[-1]
+    if method != "GET" and not (parts.path.startswith("/i/api/graphql/") and operation in _READ_OVER_POST):
+        raise TwitterAPIError(0, "Refused: %s %s is not a read, and this tool only reads" % (method, operation))
+
 # Hard safety ceiling to prevent runaway fetches; explicit --max on user lists
 # is honoured up to here (issue #50).
-_ABSOLUTE_MAX_COUNT = 10000
+_ABSOLUTE_MAX_COUNT = 1000
 
 
 # ── Session management ───────────────────────────────────────────────────
@@ -112,19 +120,16 @@ def _best_chrome_target():
 
 def _get_cffi_session():
     # type: () -> Any
-    """Return shared curl_cffi session with Chrome impersonation and optional proxy."""
+    """Return shared curl_cffi session with Chrome impersonation."""
     global _cffi_session
     if _cffi_session is None:
-        proxy = os.environ.get("TWITTER_PROXY", "")
         target = _best_chrome_target()
         sync_chrome_version(target)  # align UA/sec-ch-ua with impersonate target
         _cffi_session = _cffi_requests.Session(
             impersonate=cast(Any, target),
-            proxies={"https": proxy, "http": proxy} if proxy else None,
+            trust_env=False,  # never route the login through a proxy from the environment
         )
         logger.info("curl_cffi impersonating %s", target)
-        if proxy:
-            logger.info("Using proxy: %s", proxy[:20] + "...")
     return _cffi_session
 
 
@@ -308,19 +313,6 @@ def _normalize_explore_items(instructions, count=20):
         if len(stories) >= count:
             break
     return stories
-
-
-def _prepare_tweet_create(text, variables):
-    # type: (str, Dict[str, Any]) -> Tuple[str, Dict[str, Any]]
-    """Apply operation-specific variables and return its feature set."""
-    operation_name, weighted_length = tweet_create_route(text)
-    if operation_name == CREATE_NOTE_TWEET_OPERATION:
-        variables["disallowed_reply_options"] = None
-        logger.info(
-            "Tweet weighted=%d, using CreateNoteTweet (long-form)",
-            weighted_length,
-        )
-    return operation_name, operation_features(operation_name)
 
 
 def _created_tweet_result(data):
@@ -735,83 +727,6 @@ class TwitterClient:
         logger.info("fetch_article: tweet_id=%s", tweet_id)
         return tweet
 
-    def create_article(self, title, content_state, publish=True):
-        # type: (str, Dict[str, Any], bool) -> Dict[str, Any]
-        """Create an X Article draft, optionally publish it, and return metadata."""
-        if not title.strip():
-            raise TwitterAPIError(0, "Article title is required")
-
-        article_id = self._create_article_draft()
-        self._update_article_title(article_id, title)
-        self._update_article_content(article_id, content_state)
-        if publish:
-            article_id = self._publish_article(article_id)
-            url = "https://x.com/i/article/%s" % article_id
-        else:
-            url = "https://x.com/compose/article/edit/%s" % article_id
-
-        self._write_delay()
-        return {
-            "id": article_id,
-            "title": title,
-            "url": url,
-            "published": bool(publish),
-        }
-
-    def _create_article_draft(self):
-        # type: () -> str
-        variables = {
-            "content_state": {"blocks": [], "entity_map": []},
-            "title": "",
-        }
-        data = self._graphql_post("ArticleEntityDraftCreate", variables, ARTICLE_FEATURES)
-        result = _deep_get(
-            data,
-            "data",
-            "articleentity_create_draft",
-            "article_entity_results",
-            "result",
-        )
-        if result and result.get("rest_id"):
-            return result["rest_id"]
-        raise TwitterAPIError(0, "Failed to create article draft")
-
-    def _update_article_title(self, article_id, title):
-        # type: (str, str) -> None
-        variables = {
-            "articleEntityId": article_id,
-            "title": title,
-        }
-        self._graphql_post("ArticleEntityUpdateTitle", variables, ARTICLE_FEATURES)
-
-    def _update_article_content(self, article_id, content_state):
-        # type: (str, Dict[str, Any]) -> None
-        variables = {
-            "content_state": {
-                "blocks": content_state.get("blocks") or [],
-                "entity_map": content_state.get("entity_map") or [],
-            },
-            "article_entity": article_id,
-        }
-        self._graphql_post("ArticleEntityUpdateContent", variables, ARTICLE_FEATURES)
-
-    def _publish_article(self, article_id):
-        # type: (str) -> str
-        variables = {
-            "articleEntityId": article_id,
-            "visibilitySetting": "Public",
-        }
-        data = self._graphql_post("ArticleEntityPublish", variables, ARTICLE_FEATURES)
-        result = _deep_get(
-            data,
-            "data",
-            "articleentity_publish",
-            "article_entity_results",
-            "result",
-        )
-        if result and result.get("rest_id"):
-            return result["rest_id"]
-        raise TwitterAPIError(0, "Failed to publish article")
 
     def fetch_lists(self) -> list[TwitterList]:
         """Fetch up to ten pages of Lists the current user owns or follows."""
@@ -926,247 +841,6 @@ class TwitterClient:
     _VIDEO_CHUNK_SIZE = 2 * 1024 * 1024
     _VIDEO_PROCESS_TIMEOUT = 300  # seconds to wait for async video processing
 
-    def _write_delay(self):
-        # type: () -> None
-        """Sleep a random interval after write operations to avoid rate limits."""
-        delay = random.uniform(1.5, 4.0)
-        logger.debug("Write operation delay: %.1fs", delay)
-        time.sleep(delay)
-
-    def upload_media(self, file_path):
-        # type: (str) -> str
-        """Upload an image or video file to Twitter.  Returns the media_id string.
-
-        Uses Twitter's chunked upload API (INIT → APPEND → FINALIZE [+ STATUS]).
-        Images: JPEG, PNG, GIF, WebP up to 5 MB.
-        Videos (mp4/mov/webm): up to 512 MB, uploaded in 2 MB chunks with async STATUS polling.
-        """
-        if not os.path.isfile(file_path):
-            raise MediaUploadError("File not found: %s" % file_path)
-
-        file_size = os.path.getsize(file_path)
-        if file_size <= 0:
-            raise MediaUploadError("File is empty: %s" % file_path)
-
-        media_type = mimetypes.guess_type(file_path)[0] or ""
-        is_video = media_type in self._SUPPORTED_VIDEO_TYPES
-
-        if media_type.startswith("video/"):
-            if not is_video:
-                raise MediaUploadError(
-                    "Unsupported video format: %s (supported: mp4, mov, webm)" % media_type
-                )
-            if file_size > self._MAX_VIDEO_SIZE:
-                raise MediaUploadError(
-                    "File too large: %.1f MB (max %.0f MB)"
-                    % (file_size / (1024 * 1024), self._MAX_VIDEO_SIZE / (1024 * 1024))
-                )
-            media_category = "tweet_video"
-        else:
-            if file_size > self._MAX_IMAGE_SIZE:
-                raise MediaUploadError(
-                    "File too large: %.1f MB (max %.0f MB)"
-                    % (file_size / (1024 * 1024), self._MAX_IMAGE_SIZE / (1024 * 1024))
-                )
-            if media_type not in self._SUPPORTED_IMAGE_TYPES:
-                raise MediaUploadError(
-                    "Unsupported image format: %s (supported: jpeg, png, gif, webp)" % media_type
-                )
-            media_category = "tweet_gif" if media_type == "image/gif" else "tweet_image"
-
-        upload_url = "https://upload.twitter.com/i/media/upload.json"
-        session = _get_cffi_session()
-
-        # ── INIT ─────────────────────────────────────────────────────
-        headers = self._build_headers(url=upload_url, method="POST")
-        headers["Content-Type"] = "application/x-www-form-urlencoded"
-        init_data = {
-            "command": "INIT",
-            "total_bytes": str(file_size),
-            "media_type": media_type,
-            "media_category": media_category,
-        }
-        resp = session.post(upload_url, headers=headers, data=init_data, timeout=30)
-        if resp.status_code >= 400:
-            raise MediaUploadError("INIT failed (HTTP %d): %s" % (resp.status_code, resp.text[:300]))
-        try:
-            init_result = json.loads(resp.text)
-        except (json.JSONDecodeError, ValueError):
-            raise MediaUploadError("INIT returned invalid JSON")
-        media_id = init_result.get("media_id_string", "")
-        if not media_id:
-            raise MediaUploadError("INIT did not return media_id")
-        logger.info("Media INIT: media_id=%s category=%s", media_id, media_category)
-
-        # ── APPEND ───────────────────────────────────────────────────
-        segment_index = 0
-        with open(file_path, "rb") as f:
-            while True:
-                media_bytes = f.read(self._VIDEO_CHUNK_SIZE if is_video else None)
-                if not media_bytes:
-                    break
-                media_data = base64.b64encode(media_bytes).decode("ascii")
-                headers = self._build_headers(url=upload_url, method="POST")
-                headers.pop("Content-Type", None)
-                append_data = {
-                    "command": "APPEND",
-                    "media_id": media_id,
-                    "segment_index": str(segment_index),
-                    "media_data": media_data,
-                }
-                resp = session.post(
-                    upload_url, headers=headers, data=append_data, timeout=300 if is_video else 60
-                )
-                if resp.status_code >= 400:
-                    raise MediaUploadError(
-                        "APPEND segment %d failed (HTTP %d): %s"
-                        % (segment_index, resp.status_code, resp.text[:300])
-                    )
-                logger.info("Media APPEND: segment %d uploaded", segment_index)
-                segment_index += 1
-                if not is_video:
-                    break
-
-        # ── FINALIZE ─────────────────────────────────────────────────
-        headers = self._build_headers(url=upload_url, method="POST")
-        headers["Content-Type"] = "application/x-www-form-urlencoded"
-        finalize_data = {
-            "command": "FINALIZE",
-            "media_id": media_id,
-        }
-        resp = session.post(upload_url, headers=headers, data=finalize_data, timeout=30)
-        if resp.status_code >= 400:
-            raise MediaUploadError("FINALIZE failed (HTTP %d): %s" % (resp.status_code, resp.text[:300]))
-        logger.info("Media FINALIZE: media_id=%s ready", media_id)
-
-        # ── STATUS (whenever FINALIZE returns processing_info, e.g. video/GIF) ──
-        try:
-            finalize_result = json.loads(resp.text)
-        except (json.JSONDecodeError, ValueError):
-            finalize_result = {}
-        info = finalize_result.get("processing_info") if isinstance(finalize_result, dict) else None
-        if isinstance(info, dict):
-            deadline = time.monotonic() + self._VIDEO_PROCESS_TIMEOUT
-            while isinstance(info, dict) and info.get("state") not in (None, "succeeded"):
-                state = info.get("state")
-                if state == "failed":
-                    raise MediaUploadError(
-                        "Media processing failed: %s" % json.dumps(info.get("error", info))
-                    )
-                raw_wait = info.get("check_after_secs")
-                try:
-                    wait = max(1.0, float(raw_wait)) if raw_wait is not None else 3.0
-                except (TypeError, ValueError):
-                    wait = 3.0
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise MediaUploadError(
-                        "Media processing timed out after %ds" % self._VIDEO_PROCESS_TIMEOUT
-                    )
-                time.sleep(min(wait, remaining))
-                if time.monotonic() >= deadline:
-                    raise MediaUploadError(
-                        "Media processing timed out after %ds" % self._VIDEO_PROCESS_TIMEOUT
-                    )
-                headers = self._build_headers(url=upload_url, method="GET")
-                resp = session.get(
-                    upload_url,
-                    headers=headers,
-                    params={"command": "STATUS", "media_id": media_id},
-                    timeout=30,
-                )
-                if resp.status_code >= 400:
-                    raise MediaUploadError(
-                        "STATUS failed (HTTP %d): %s" % (resp.status_code, resp.text[:300])
-                    )
-                try:
-                    status_result = json.loads(resp.text)
-                except (json.JSONDecodeError, ValueError):
-                    raise MediaUploadError("STATUS returned invalid JSON")
-                info = status_result.get("processing_info") if isinstance(status_result, dict) else None
-            logger.info("Media STATUS: processing complete")
-
-        return media_id
-
-    def create_tweet(self, text, reply_to_id=None, media_ids=None):
-        # type: (str, Optional[str], Optional[List[str]]) -> str
-        """Post a new tweet.  Returns the new tweet ID.
-
-        Posts exceeding 280 weighted characters automatically route through
-        CreateNoteTweet for X Premium long-form posts.
-        """
-        media_entities = []
-        if media_ids:
-            media_entities = [{"media_id": mid, "tagged_users": []} for mid in media_ids]
-        variables = {
-            "tweet_text": text,
-            "media": {"media_entities": media_entities, "possibly_sensitive": False},
-            "semantic_annotation_ids": [],
-            "dark_request": False,
-            "includePromotedContent": False,
-        }  # type: Dict[str, Any]
-        if reply_to_id:
-            variables["reply"] = {
-                "in_reply_to_tweet_id": reply_to_id,
-                "exclude_reply_user_ids": [],
-            }
-        operation_name, features = _prepare_tweet_create(text, variables)
-        data = self._graphql_post(operation_name, variables, features)
-        self._write_delay()
-        result = _created_tweet_result(data)
-        if result:
-            return result.get("rest_id", "")
-        raise TwitterAPIError(0, "Failed to create tweet (op=%s)" % operation_name)
-
-    def delete_tweet(self, tweet_id):
-        # type: (str) -> bool
-        """Delete a tweet.  Returns True on success."""
-        variables = {"tweet_id": tweet_id, "dark_request": False}
-        self._graphql_post("DeleteTweet", variables)
-        self._write_delay()
-        return True
-
-    def like_tweet(self, tweet_id):
-        # type: (str) -> bool
-        """Like a tweet.  Returns True on success."""
-        self._graphql_post("FavoriteTweet", {"tweet_id": tweet_id})
-        self._write_delay()
-        return True
-
-    def unlike_tweet(self, tweet_id):
-        # type: (str) -> bool
-        """Unlike a tweet.  Returns True on success."""
-        self._graphql_post("UnfavoriteTweet", {"tweet_id": tweet_id, "dark_request": False})
-        self._write_delay()
-        return True
-
-    def retweet(self, tweet_id):
-        # type: (str) -> bool
-        """Retweet a tweet.  Returns True on success."""
-        self._graphql_post("CreateRetweet", {"tweet_id": tweet_id, "dark_request": False})
-        self._write_delay()
-        return True
-
-    def unretweet(self, tweet_id):
-        # type: (str) -> bool
-        """Undo a retweet.  Returns True on success."""
-        self._graphql_post("DeleteRetweet", {"source_tweet_id": tweet_id, "dark_request": False})
-        self._write_delay()
-        return True
-
-    def bookmark_tweet(self, tweet_id):
-        # type: (str) -> bool
-        """Bookmark a tweet.  Returns True on success."""
-        self._graphql_post("CreateBookmark", {"tweet_id": tweet_id})
-        self._write_delay()
-        return True
-
-    def unbookmark_tweet(self, tweet_id):
-        # type: (str) -> bool
-        """Remove a tweet from bookmarks.  Returns True on success."""
-        self._graphql_post("DeleteBookmark", {"tweet_id": tweet_id})
-        self._write_delay()
-        return True
 
     def fetch_me(self):
         # type: () -> UserProfile
@@ -1222,61 +896,6 @@ class TwitterClient:
 
         raise TwitterAPIError(0, "Failed to fetch current user info")
 
-    def quote_tweet(self, tweet_id, text, media_ids=None):
-        # type: (str, str, Optional[List[str]]) -> str
-        """Quote-tweet a tweet.  Returns the new tweet ID.
-
-        Args:
-            tweet_id: The tweet ID to quote.
-            text: Commentary text.
-            media_ids: Optional list of media IDs (from upload_media) to attach.
-        """
-        media_entities = []
-        if media_ids:
-            media_entities = [{"media_id": mid, "tagged_users": []} for mid in media_ids]
-        variables = {
-            "tweet_text": text,
-            "attachment_url": "https://x.com/i/status/%s" % tweet_id,
-            "media": {"media_entities": media_entities, "possibly_sensitive": False},
-            "semantic_annotation_ids": [],
-            "dark_request": False,
-            "includePromotedContent": False,
-        }
-        operation_name, features = _prepare_tweet_create(text, variables)
-        data = self._graphql_post(operation_name, variables, features)
-        self._write_delay()
-        result = _created_tweet_result(data)
-        if result:
-            return result.get("rest_id", "")
-        raise TwitterAPIError(0, "Failed to create quote tweet (op=%s)" % operation_name)
-
-    def follow_user(self, user_id):
-        # type: (str) -> bool
-        """Follow a user by user ID.  Returns True on success."""
-        url = "https://x.com/i/api/1.1/friendships/create.json"
-        body = {"user_id": user_id, "include_profile_interstitial_type": "1"}
-        headers = self._build_headers(url=url, method="POST")
-        headers["Content-Type"] = "application/x-www-form-urlencoded"
-        session = _get_cffi_session()
-        response = session.post(url, headers=headers, data=body, timeout=30)
-        if response.status_code >= 400:
-            raise TwitterAPIError(response.status_code, "Failed to follow user")
-        self._write_delay()
-        return True
-
-    def unfollow_user(self, user_id):
-        # type: (str) -> bool
-        """Unfollow a user by user ID.  Returns True on success."""
-        url = "https://x.com/i/api/1.1/friendships/destroy.json"
-        body = {"user_id": user_id, "include_profile_interstitial_type": "1"}
-        headers = self._build_headers(url=url, method="POST")
-        headers["Content-Type"] = "application/x-www-form-urlencoded"
-        session = _get_cffi_session()
-        response = session.post(url, headers=headers, data=body, timeout=30)
-        if response.status_code >= 400:
-            raise TwitterAPIError(response.status_code, "Failed to unfollow user")
-        self._write_delay()
-        return True
 
     # ── Internal: timeline / user list fetchers ──────────────────────
 
@@ -1506,6 +1125,7 @@ class TwitterClient:
         Uses curl_cffi for Chrome TLS/JA3/HTTP2 fingerprint impersonation.
         Handles both GET and POST. Retries on HTTP 429 and JSON error code 88.
         """
+        _assert_read_only(url, method)
         headers = self._build_headers(url=url, method=method)
         session = _get_cffi_session()
         json_body = body  # curl_cffi handles JSON serialization
@@ -1514,10 +1134,10 @@ class TwitterClient:
             try:
                 if method == "POST":
                     response = session.post(
-                        url, headers=headers, json=json_body, timeout=30,
+                        url, headers=headers, json=json_body, timeout=30, allow_redirects=False,
                     )
                 else:
-                    response = session.get(url, headers=headers, timeout=30)
+                    response = session.get(url, headers=headers, timeout=30, allow_redirects=False)
 
                 status_code = response.status_code
                 if status_code == 429 and attempt < self._max_retries:
@@ -1684,7 +1304,9 @@ class TwitterClient:
 
             for bootstrap_url, req_headers, is_authenticated in candidates:
                 try:
-                    resp = cffi_session.get(bootstrap_url, headers=req_headers, timeout=10)
+                    resp = cffi_session.get(
+                        bootstrap_url, headers=req_headers, timeout=10, allow_redirects=not is_authenticated,
+                    )
                     resp_status = getattr(resp, "status_code", 200)
                     if isinstance(resp_status, int) and resp_status >= 400:
                         raise ValueError("HTTP %s from %s" % (resp_status, bootstrap_url))
@@ -1729,8 +1351,7 @@ class TwitterClient:
             logger.warning(
                 "Failed to init ClientTransaction: %s — x-client-transaction-id is "
                 "UNAVAILABLE. Write requests will be REFUSED (unsigned POSTs risk "
-                "account flags/suspension). Run `twitter doctor` to diagnose, or set "
-                "TWITTER_ALLOW_UNSIGNED=1 to override at your own risk.",
+                "account flags/suspension). Run `twitter doctor` to diagnose.",
                 exc,
             )
 
@@ -1785,11 +1406,8 @@ class TwitterClient:
                 "REFUSING unsigned write: x-client-transaction-id is not available "
                 "(ClientTransaction failed to init). X treats unsigned POST requests as "
                 "automation and can flag or suspend the account. Fix the ClientTransaction "
-                "bootstrap, or set TWITTER_ALLOW_UNSIGNED=1 to override at your own risk."
+                "bootstrap."
             )
-            if os.environ.get("TWITTER_ALLOW_UNSIGNED") == "1":
-                logger.warning("%s [overridden by TWITTER_ALLOW_UNSIGNED=1]", msg)
-            else:
-                logger.error("%s", msg)
-                raise TwitterAPIError(0, msg)
+            logger.error("%s", msg)
+            raise TwitterAPIError(0, msg)
         return headers

@@ -1222,7 +1222,6 @@ class TestParseTweetResult:
         )
 
 
-
 # ── TwitterAPIError ──────────────────────────────────────────────────────
 
 class TestTwitterAPIError:
@@ -1344,144 +1343,8 @@ class TestParseUserResult:
 
 # ── upload_media ─────────────────────────────────────────────────────────
 
-class TestUploadMedia:
-    """Tests for TwitterClient.upload_media()."""
-
-    def _make_client(self):
-        client = TwitterClient.__new__(TwitterClient)
-        client._auth_token = "tok"
-        client._ct0 = "ct0"
-        client._cookie_string = None
-        client._request_delay = 0
-        client._max_retries = 3
-        client._retry_base_delay = 5.0
-        client._max_count = 200
-        # media upload is a POST: it needs a transaction id like any other write
-        client._client_transaction = MagicMock()
-        client._client_transaction.generate_transaction_id.return_value = "tid-media"
-        client._ct_init_attempted = True
-        return client
-
-    @patch("twitter_cli.client._get_cffi_session")
-    def test_upload_media_init_append_finalize(self, mock_session, tmp_path):
-        """Happy path: INIT → APPEND → FINALIZE returns media_id."""
-        img = tmp_path / "photo.jpg"
-        img.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 100)  # fake JPEG
-
-        mock_resp_init = MagicMock()
-        mock_resp_init.status_code = 200
-        mock_resp_init.text = '{"media_id_string": "12345"}'
-
-        mock_resp_append = MagicMock()
-        mock_resp_append.status_code = 200
-        mock_resp_append.text = ""
-
-        mock_resp_finalize = MagicMock()
-        mock_resp_finalize.status_code = 200
-        mock_resp_finalize.text = '{"media_id_string": "12345"}'
-
-        sess = MagicMock()
-        sess.post = MagicMock(side_effect=[mock_resp_init, mock_resp_append, mock_resp_finalize])
-        mock_session.return_value = sess
-
-        client = self._make_client()
-        media_id = client.upload_media(str(img))
-
-        assert media_id == "12345"
-        assert sess.post.call_count == 3
-
-    def test_upload_media_file_not_found(self):
-        from twitter_cli.exceptions import MediaUploadError
-
-        client = self._make_client()
-        with pytest.raises(MediaUploadError, match="File not found"):
-            client.upload_media("/nonexistent/file.jpg")
-
-    def test_upload_media_too_large(self, tmp_path):
-        from twitter_cli.exceptions import MediaUploadError
-
-        img = tmp_path / "big.jpg"
-        img.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * (6 * 1024 * 1024))  # 6 MB
-
-        client = self._make_client()
-        with pytest.raises(MediaUploadError, match="File too large"):
-            client.upload_media(str(img))
-
-    def test_upload_media_unsupported_format(self, tmp_path):
-        from twitter_cli.exceptions import MediaUploadError
-
-        txt = tmp_path / "notes.txt"
-        txt.write_text("hello")
-
-        client = self._make_client()
-        with pytest.raises(MediaUploadError, match="Unsupported image format"):
-            client.upload_media(str(txt))
-
 
 # ── create_tweet with media_ids ──────────────────────────────────────────
-
-class TestCreateTweetWithMedia:
-    """Tests that media_ids are correctly passed into CreateTweet variables."""
-
-    @patch("twitter_cli.client._get_cffi_session")
-    def test_create_tweet_with_media_ids(self, mock_session):
-        sess = MagicMock()
-        mock_session.return_value = sess
-
-        client = TwitterClient.__new__(TwitterClient)
-        client._auth_token = "tok"
-        client._ct0 = "ct0"
-        client._cookie_string = None
-        client._request_delay = 0
-        client._max_retries = 0
-        client._retry_base_delay = 0
-        client._max_count = 200
-        client._client_transaction = None
-        client._ct_init_attempted = True
-
-        captured_body = {}
-
-        def mock_graphql_post(operation_name, variables, features=None):
-            captured_body.update(variables)
-            return {"data": {"create_tweet": {"tweet_results": {"result": {"rest_id": "99"}}}}}
-
-        client._graphql_post = mock_graphql_post
-
-        result = client.create_tweet("test", media_ids=["111", "222"])
-        assert result == "99"
-
-        entities = captured_body["media"]["media_entities"]
-        assert len(entities) == 2
-        assert entities[0]["media_id"] == "111"
-        assert entities[1]["media_id"] == "222"
-
-    @patch("twitter_cli.client._get_cffi_session")
-    def test_create_tweet_without_media_ids(self, mock_session):
-        sess = MagicMock()
-        mock_session.return_value = sess
-
-        client = TwitterClient.__new__(TwitterClient)
-        client._auth_token = "tok"
-        client._ct0 = "ct0"
-        client._cookie_string = None
-        client._request_delay = 0
-        client._max_retries = 0
-        client._retry_base_delay = 0
-        client._max_count = 200
-        client._client_transaction = None
-        client._ct_init_attempted = True
-
-        captured_body = {}
-
-        def mock_graphql_post(operation_name, variables, features=None):
-            captured_body.update(variables)
-            return {"data": {"create_tweet": {"tweet_results": {"result": {"rest_id": "88"}}}}}
-
-        client._graphql_post = mock_graphql_post
-
-        result = client.create_tweet("no media")
-        assert result == "88"
-        assert captured_body["media"]["media_entities"] == []
 
 
 # ── fetch_search uses POST ────────────────────────────────────────────────
@@ -1586,14 +1449,14 @@ class TestStaleQueryRetry:
 
     def test_graphql_post_retries_query_unspecified_with_live_id(self):
         client = TwitterClient.__new__(TwitterClient)
-        fallback = FALLBACK_QUERY_IDS["CreateTweet"]
+        fallback = FALLBACK_QUERY_IDS["SearchTimeline"]
         requests = []
 
         def api_request(url, method="GET", body=None):
             requests.append((url, method, body))
             if len(requests) == 1:
                 raise TwitterAPIError(0, "Twitter API returned errors: Query: Unspecified")
-            return {"data": {"create_tweet": {}}}
+            return {"data": {"search_by_raw_query": {}}}
 
         client._api_request = api_request
 
@@ -1604,12 +1467,12 @@ class TestStaleQueryRetry:
             ),
             patch("twitter_cli.client._invalidate_query_id") as invalidate,
         ):
-            result = client._graphql_post("CreateTweet", {"tweet_text": "hello"}, FEATURES)
+            result = client._graphql_post("SearchTimeline", {"rawQuery": "hello"}, FEATURES)
 
-        assert result == {"data": {"create_tweet": {}}}
+        assert result == {"data": {"search_by_raw_query": {}}}
         assert requests[0][2]["queryId"] == fallback
         assert requests[1][2]["queryId"] == "live-query-id"
-        invalidate.assert_called_once_with("CreateTweet")
+        invalidate.assert_called_once_with("SearchTimeline")
 
     def test_graphql_get_does_not_retry_unrelated_status_zero_error(self):
         client = TwitterClient.__new__(TwitterClient)
@@ -1630,11 +1493,6 @@ class TestStaleQueryRetry:
 
 
 class TestQueryIdResolution:
-    def test_env_override_takes_precedence(self, monkeypatch):
-        from twitter_cli import graphql
-
-        monkeypatch.setenv("TWITTER_QID_SearchTimeline", "pinned-search-qid")
-        assert graphql._resolve_query_id("SearchTimeline") == "pinned-search-qid"
 
     def test_disk_cache_roundtrip_and_invalidation(self, monkeypatch, tmp_path):
         import json
@@ -1804,13 +1662,6 @@ class TestUnsignedWriteGuard:
             client._build_headers("https://x.com/i/api/graphql/qid/CreateTweet", "POST")
         assert "REFUSING unsigned write" in str(exc.value)
 
-    def test_override_env_allows_unsigned_post(self, monkeypatch):
-        monkeypatch.setenv("TWITTER_ALLOW_UNSIGNED", "1")
-        client = self._client()
-        headers = client._build_headers(
-            "https://x.com/i/api/graphql/qid/CreateTweet", "POST"
-        )
-        assert "X-Client-Transaction-Id" not in headers
 
     def test_get_without_transaction_id_is_allowed(self):
         client = self._client()
@@ -1989,220 +1840,3 @@ class TestFetchExploreNews:
         ]
 
 
-class TestCreateLongFormTweet:
-    @staticmethod
-    def _make_client():
-        client = TwitterClient.__new__(TwitterClient)
-        client._write_delay = lambda: None
-        return client
-
-    def test_standard_tweet_uses_create_tweet(self):
-        from twitter_cli.graphql import NOTE_TWEET_FEATURES
-
-        client = self._make_client()
-        calls = []
-
-        def mock_graphql_post(operation_name, variables, features=None):
-            calls.append((operation_name, variables, features))
-            return {"data": {"create_tweet": {"tweet_results": {"result": {"rest_id": "88"}}}}}
-
-        client._graphql_post = mock_graphql_post
-
-        assert client.create_tweet("x" * 280) == "88"
-        op, variables, features = calls[0]
-        assert op == "CreateTweet"
-        assert "disallowed_reply_options" not in variables
-        assert features is FEATURES
-        assert NOTE_TWEET_FEATURES.keys().isdisjoint(features)
-
-    def test_long_tweet_uses_create_note_tweet(self):
-        from twitter_cli.graphql import NOTE_TWEET_FEATURES
-
-        client = self._make_client()
-        calls = []
-
-        def mock_graphql_post(operation_name, variables, features=None):
-            calls.append((operation_name, variables, features))
-            return {
-                "data": {"notetweet_create": {"tweet_results": {"result": {"rest_id": "99"}}}}
-            }
-
-        client._graphql_post = mock_graphql_post
-
-        assert client.create_tweet("x" * 281, reply_to_id="123") == "99"
-        op, variables, features = calls[0]
-        assert op == "CreateNoteTweet"
-        assert variables["disallowed_reply_options"] is None
-        assert variables["reply"]["in_reply_to_tweet_id"] == "123"
-        assert features == dict(FEATURES, **NOTE_TWEET_FEATURES)
-
-    def test_long_quote_uses_create_note_tweet(self):
-        from twitter_cli.graphql import NOTE_TWEET_FEATURES
-
-        client = self._make_client()
-        calls = []
-
-        def mock_graphql_post(operation_name, variables, features=None):
-            calls.append((operation_name, variables, features))
-            return {
-                "data": {"notetweet_create": {"tweet_results": {"result": {"rest_id": "100"}}}}
-            }
-
-        client._graphql_post = mock_graphql_post
-
-        assert client.quote_tweet("456", "x" * 281) == "100"
-        op, variables, features = calls[0]
-        assert op == "CreateNoteTweet"
-        assert variables["attachment_url"] == "https://x.com/i/status/456"
-        assert features == dict(FEATURES, **NOTE_TWEET_FEATURES)
-
-
-class TestUploadVideo:
-    def _make_client(self):
-        client = TwitterClient.__new__(TwitterClient)
-        client._auth_token = "tok"
-        client._ct0 = "ct0"
-        client._cookie_string = None
-        client._client_transaction = MagicMock()
-        client._client_transaction.generate_transaction_id.return_value = "tid-video"
-        client._ct_init_attempted = True
-        return client
-
-    @patch("twitter_cli.client.time.sleep")
-    @patch("twitter_cli.client._get_cffi_session")
-    def test_upload_video_chunks_and_polls_status(self, mock_session, _mock_sleep, tmp_path):
-        vid = tmp_path / "clip.mp4"
-        # 5 MB -> 3 chunks (2 MB + 2 MB + 1 MB) staying under X's 5 MB base64 segment cap
-        vid.write_bytes(b"\x00" * (5 * 1024 * 1024))
-
-        resp_init = MagicMock(status_code=200, text='{"media_id_string": "vid-999"}')
-        resp_append = MagicMock(status_code=204, text="")
-        resp_finalize = MagicMock(
-            status_code=200,
-            text='{"media_id_string": "vid-999", "processing_info": {"state": "pending", "check_after_secs": 1}}',
-        )
-        resp_status = MagicMock(
-            status_code=200,
-            text='{"media_id_string": "vid-999", "processing_info": {"state": "succeeded"}}',
-        )
-
-        sess = MagicMock()
-        sess.post = MagicMock(
-            side_effect=[resp_init, resp_append, resp_append, resp_append, resp_finalize]
-        )
-        sess.get = MagicMock(return_value=resp_status)
-        mock_session.return_value = sess
-
-        client = self._make_client()
-        media_id = client.upload_media(str(vid))
-
-        assert media_id == "vid-999"
-        assert sess.post.call_count == 5
-        post_datas = [c.kwargs["data"] for c in sess.post.call_args_list]
-        assert [d["command"] for d in post_datas] == ["INIT", "APPEND", "APPEND", "APPEND", "FINALIZE"]
-        assert post_datas[0]["media_category"] == "tweet_video"
-        assert [d["segment_index"] for d in post_datas[1:4]] == ["0", "1", "2"]
-        assert sess.get.call_count == 1
-        assert sess.get.call_args.kwargs["params"] == {"command": "STATUS", "media_id": "vid-999"}
-
-    @patch("twitter_cli.client.time.sleep")
-    @patch("twitter_cli.client._get_cffi_session")
-    def test_upload_video_raises_on_failed_processing(self, mock_session, _mock_sleep, tmp_path):
-        from twitter_cli.exceptions import MediaUploadError
-
-        vid = tmp_path / "bad.mp4"
-        vid.write_bytes(b"\x00" * 100)
-
-        sess = MagicMock()
-        sess.post = MagicMock(
-            side_effect=[
-                MagicMock(status_code=200, text='{"media_id_string": "vid-1"}'),
-                MagicMock(status_code=204, text=""),
-                MagicMock(
-                    status_code=200,
-                    text='{"processing_info": {"state": "failed", "error": {"message": "bad codec"}}}',
-                ),
-            ]
-        )
-        mock_session.return_value = sess
-
-        client = self._make_client()
-        with pytest.raises(MediaUploadError, match="Media processing failed"):
-            client.upload_media(str(vid))
-
-
-class TestCreateArticle:
-    def _make_client(self):
-        client = TwitterClient.__new__(TwitterClient)
-        client._write_delay = lambda: None
-        return client
-
-    def test_create_article_publishes_draft_with_content(self):
-        client = self._make_client()
-        calls = []
-
-        def mock_graphql_post(operation_name, variables, features=None):
-            calls.append((operation_name, variables))
-            if operation_name == "ArticleEntityDraftCreate":
-                return {
-                    "data": {
-                        "articleentity_create_draft": {
-                            "article_entity_results": {"result": {"rest_id": "draft-1"}}
-                        }
-                    }
-                }
-            if operation_name == "ArticleEntityPublish":
-                return {
-                    "data": {
-                        "articleentity_publish": {
-                            "article_entity_results": {"result": {"rest_id": "article-1"}}
-                        }
-                    }
-                }
-            return {"data": {}}
-
-        client._graphql_post = mock_graphql_post
-        result = client.create_article(
-            "Title", {"blocks": [{"text": "Body"}], "entity_map": []}, publish=True
-        )
-
-        assert result == {
-            "id": "article-1",
-            "title": "Title",
-            "url": "https://x.com/i/article/article-1",
-            "published": True,
-        }
-        assert [c[0] for c in calls] == [
-            "ArticleEntityDraftCreate",
-            "ArticleEntityUpdateTitle",
-            "ArticleEntityUpdateContent",
-            "ArticleEntityPublish",
-        ]
-
-    def test_create_article_draft_skips_publish(self):
-        client = self._make_client()
-        calls = []
-
-        def mock_graphql_post(operation_name, variables, features=None):
-            calls.append(operation_name)
-            if operation_name == "ArticleEntityDraftCreate":
-                return {
-                    "data": {
-                        "articleentity_create_draft": {
-                            "article_entity_results": {"result": {"rest_id": "draft-2"}}
-                        }
-                    }
-                }
-            return {"data": {}}
-
-        client._graphql_post = mock_graphql_post
-        result = client.create_article("Draft title", {"blocks": [], "entity_map": []}, publish=False)
-
-        assert result["id"] == "draft-2"
-        assert result["published"] is False
-        assert result["url"] == "https://x.com/compose/article/edit/draft-2"
-        assert calls == [
-            "ArticleEntityDraftCreate",
-            "ArticleEntityUpdateTitle",
-            "ArticleEntityUpdateContent",
-        ]

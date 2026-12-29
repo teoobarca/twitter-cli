@@ -4,11 +4,11 @@ build-backend = "hatchling.build"
 
 [project]
 name = "twitter-cli"
-version = "0.9.0"
-description = "A CLI for Twitter/X — feed, bookmarks, and user timeline in terminal"
+version = "0.9.0+teo.1"
+description = "Read-only X/Twitter CLI (hardened fork of jackwener/twitter-cli)"
 readme = "README.md"
 license = "Apache-2.0"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 authors = [{ name = "jackwener", email = "jakevingoo@gmail.com" }]
 keywords = ["twitter", "x", "cli", "feed", "timeline"]
 classifiers = [
@@ -41,9 +41,9 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/jackwener/twitter-cli"
-Repository = "https://github.com/jackwener/twitter-cli"
-Issues = "https://github.com/jackwener/twitter-cli/issues"
+Homepage = "https://github.com/teoobarca/twitter-cli"
+Upstream = "https://github.com/jackwener/twitter-cli"
+Repository = "https://github.com/teoobarca/twitter-cli"
 
 [project.scripts]
 twitter = "twitter_cli.cli:cli"
@@ -60,7 +60,7 @@ markers = [
 line-length = 100
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.12"
 ignore_missing_imports = true
 check_untyped_defs = true
 warn_unused_ignores = true
@@ -68,3 +68,7 @@ no_implicit_optional = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["twitter_cli"]
+
+[tool.uv]
+# Hijacked releases are usually caught within days, so never lock anything younger.
+exclude-newer = "7 days"
