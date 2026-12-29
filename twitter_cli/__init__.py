@@ -10,7 +10,7 @@ try:
 
     __version__ = version("twitter-cli")
 except Exception:
-    __version__ = "0.0.0"
+    __version__ = "0.9.0+teo.1"
 
 if TYPE_CHECKING:
     from .auth import get_cookies

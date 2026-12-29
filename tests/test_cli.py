@@ -815,8 +815,6 @@ def test_cli_news_json(monkeypatch) -> None:
 
 
 def test_cli_doctor_json_never_leaks_secrets(monkeypatch, tmp_path) -> None:
-    monkeypatch.setenv("TWITTER_AUTH_TOKEN", "super-secret-auth-token")
-    monkeypatch.setenv("TWITTER_CT0", "super-secret-ct0")
     monkeypatch.setattr("twitter_cli.cli._qid_cache_path", lambda: tmp_path / "missing.json")
     monkeypatch.setattr(
         "twitter_cli.cli.TwitterClient._ct_cache_path",
@@ -824,6 +822,11 @@ def test_cli_doctor_json_never_leaks_secrets(monkeypatch, tmp_path) -> None:
     )
     runner = CliRunner()
 
+    monkeypatch.setattr(
+        "twitter_cli.cli.get_cookies",
+        lambda: {"auth_token": "super-secret-auth-token", "ct0": "super-secret-ct0", "cookie_string": "auth_token=super-secret-auth-token; ct0=super-secret-ct0"},
+    )
+    monkeypatch.setattr("twitter_cli.cli.verify_cookies", lambda *_args: {"screen_name": "alice"})
     result = runner.invoke(cli, ["doctor", "--json"])
 
     assert result.exit_code == 0, result.output

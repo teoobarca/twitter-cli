@@ -80,3 +80,16 @@ def fixture_loader():
         return json.loads((fixture_dir / name).read_text(encoding="utf-8"))
 
     return _load
+
+
+@pytest.fixture(autouse=True)
+def no_real_login_or_network(monkeypatch):
+    """No test may read the developer's browser or reach the network, whatever the code under test does."""
+    import browser_cookie3
+    import curl_cffi
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("a test tried to use the real login or the network")
+
+    monkeypatch.setattr(browser_cookie3, "chrome", refuse)
+    monkeypatch.setattr(curl_cffi.Curl, "perform", refuse)

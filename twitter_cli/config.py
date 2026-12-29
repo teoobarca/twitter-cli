@@ -76,7 +76,6 @@ def _resolve_config_path(config_path: Optional[str]) -> Optional[Path]:
         return path if path.exists() else None
 
     candidates = [
-        Path.cwd() / "config.yaml",
         Path.home() / ".twitter-cli" / "config.yaml",
         Path(__file__).parent.parent / "config.yaml",
     ]

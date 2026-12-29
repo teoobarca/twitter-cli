@@ -127,6 +127,7 @@ def _get_cffi_session():
         sync_chrome_version(target)  # align UA/sec-ch-ua with impersonate target
         _cffi_session = _cffi_requests.Session(
             impersonate=cast(Any, target),
+            discard_cookies=True,  # the login travels only in headers this code builds, never in a jar
             trust_env=False,  # never route the login through a proxy from the environment
         )
         logger.info("curl_cffi impersonating %s", target)
@@ -135,9 +136,12 @@ def _get_cffi_session():
 
 def _url_fetch(url, headers=None):
     # type: (str, Optional[Dict[str, str]]) -> str
-    """URL fetch using curl_cffi for proper TLS fingerprint."""
+    """Fetch a public x.com page or script. Never carries the login."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or parts.netloc not in ("x.com", "abs.twimg.com"):
+        raise TwitterAPIError(0, "Refused: scripts are only read from x.com and abs.twimg.com")
     session = _get_cffi_session()
-    resp = session.get(url, headers=headers or {}, timeout=30)
+    resp = session.get(url, headers=headers or {}, timeout=30, allow_redirects=False)
     resp.raise_for_status()
     return resp.text
 
